@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { useData } from "@/context/DataContext";
 import { analyzeDataset } from "@/lib/dataAnalysis";
 import { imputeMissingValues } from "@/lib/dataCleaning";
+import { serializeToCsv } from "@/lib/csvExport";
 import { toast } from "sonner";
 
 export default function DataCleaningTools() {
@@ -80,26 +81,21 @@ export default function DataCleaningTools() {
   };
 
   const exportCSV = () => {
-    const headers = allCols.join(",");
-    const rows = dataset.data.map((row) =>
-      allCols.map((col) => {
-        const v = row[col];
-        if (v === null || v === undefined) return "";
-        const s = String(v);
-        return s.includes(",") || s.includes('"') || s.includes("\n")
-          ? `"${s.replace(/"/g, '""')}"`
-          : s;
-      }).join(",")
-    );
-    const csv = [headers, ...rows].join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "cleaned-data.csv";
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success("CSV exported successfully!");
+    try {
+      const csv = serializeToCsv(dataset.data, allCols);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "cleaned-data.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast.success("CSV exported successfully!");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to export CSV.");
+    }
   };
 
   return (
