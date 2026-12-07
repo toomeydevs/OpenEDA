@@ -4,7 +4,9 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { useData } from "@/context/DataContext";
-import { analyzeDataset, ColumnInfo } from "@/lib/dataAnalysis";
+import { analyzeDataset } from "@/lib/dataAnalysis";
+import { imputeMissingValues } from "@/lib/dataCleaning";
+import { serializeToCsv } from "@/lib/csvExport";
 import { toast } from "sonner";
 
 export default function DataCleaningTools() {
@@ -64,69 +66,36 @@ export default function DataCleaningTools() {
 
   const fillMissing = () => {
     if (!fillColumn) return;
-    const col = dataset.columnInfos.find((c) => c.name === fillColumn);
-    if (!col) return;
+    const column = dataset.columnInfos.find((item) => item.name === fillColumn);
+    if (!column) return;
 
-    let fillValue: unknown;
-    if (col.type === "numerical") {
-      const nums = dataset.data.map((r) => Number(r[fillColumn])).filter((n) => !isNaN(n)).sort((a, b) => a - b);
-      if (fillStrategy === "mean") fillValue = nums.reduce((a, b) => a + b, 0) / nums.length;
-      else if (fillStrategy === "median") {
-        const mid = Math.floor(nums.length / 2);
-        fillValue = nums.length % 2 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
-      } else {
-        const freq: Record<number, number> = {};
-        for (const n of nums) freq[n] = (freq[n] || 0) + 1;
-        fillValue = Number(Object.entries(freq).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0);
-      }
-    } else {
-      // mode for categorical
-      const freq: Record<string, number> = {};
-      for (const r of dataset.data) {
-        const v = r[fillColumn];
-        if (v !== null && v !== undefined && v !== "") {
-          const s = String(v);
-          freq[s] = (freq[s] || 0) + 1;
-        }
-      }
-      fillValue = Object.entries(freq).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
+    try {
+      const result = imputeMissingValues(dataset.data, column, fillStrategy);
+      updateData(result.data);
+      toast.success(
+        `Filled ${result.filledCount} missing values in "${fillColumn}" with ${fillStrategy} (${typeof result.fillValue === "number" ? result.fillValue.toFixed(2) : result.fillValue}).`
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to fill missing values.");
     }
-
-    const cleaned = dataset.data.map((row) => {
-      const v = row[fillColumn];
-      if (v === null || v === undefined || v === "") {
-        return { ...row, [fillColumn]: fillValue };
-      }
-      return row;
-    });
-    const filled = cleaned.filter(
-      (r, i) => r[fillColumn] !== dataset.data[i][fillColumn]
-    ).length;
-    updateData(cleaned);
-    toast.success(`Filled ${filled} missing values in "${fillColumn}" with ${fillStrategy} (${typeof fillValue === 'number' ? fillValue.toFixed(2) : fillValue}).`);
   };
 
   const exportCSV = () => {
-    const headers = allCols.join(",");
-    const rows = dataset.data.map((row) =>
-      allCols.map((col) => {
-        const v = row[col];
-        if (v === null || v === undefined) return "";
-        const s = String(v);
-        return s.includes(",") || s.includes('"') || s.includes("\n")
-          ? `"${s.replace(/"/g, '""')}"`
-          : s;
-      }).join(",")
-    );
-    const csv = [headers, ...rows].join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "cleaned-data.csv";
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success("CSV exported successfully!");
+    try {
+      const csv = serializeToCsv(dataset.data, allCols);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "cleaned-data.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast.success("CSV exported successfully!");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to export CSV.");
+    }
   };
 
   return (

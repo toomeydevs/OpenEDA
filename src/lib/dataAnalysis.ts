@@ -32,77 +32,139 @@ export interface DatasetInfo {
   data: Record<string, unknown>[];
 }
 
-export function detectColumnType(values: unknown[]): ColumnInfo["type"] {
-  const nonNull = values.filter((v) => v !== null && v !== undefined && v !== "");
-  if (nonNull.length === 0) return "unknown";
+/**
+ * Converts a supported numeric value to a finite number.
+ * Empty values, booleans, non-numeric strings, NaN and infinities are invalid.
+ */
+function parseNumericValue(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
 
-  let numCount = 0;
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const normalizedValue = value.trim();
+  if (normalizedValue === "") {
+    return null;
+  }
+
+  const parsedValue = Number(normalizedValue);
+  return Number.isFinite(parsedValue) ? parsedValue : null;
+}
+
+function isMissingValue(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    (typeof value === "string" && value.trim() === "")
+  );
+}
+
+function getNumericValues(
+  data: Record<string, unknown>[],
+  column: string
+): number[] {
+  return data
+    .map((row) => parseNumericValue(row[column]))
+    .filter((value): value is number => value !== null);
+}
+
+function percentile(sortedValues: number[], percentage: number): number {
+  const index = (percentage / 100) * (sortedValues.length - 1);
+  const lowerIndex = Math.floor(index);
+  const fraction = index - lowerIndex;
+  const lowerValue = sortedValues[lowerIndex];
+  const upperValue = sortedValues[Math.min(lowerIndex + 1, sortedValues.length - 1)];
+
+  return lowerValue + (upperValue - lowerValue) * fraction;
+}
+
+export function detectColumnType(values: unknown[]): ColumnInfo["type"] {
+  const nonMissingValues = values.filter((value) => !isMissingValue(value));
+  if (nonMissingValues.length === 0) return "unknown";
+
+  let numericCount = 0;
   let dateCount = 0;
 
-  for (const v of nonNull.slice(0, 100)) {
-    const str = String(v).trim();
-    if (!isNaN(Number(str)) && str !== "") {
-      numCount++;
-    } else if (!isNaN(Date.parse(str)) && str.length > 4) {
-      dateCount++;
+  for (const value of nonMissingValues.slice(0, 100)) {
+    if (parseNumericValue(value) !== null) {
+      numericCount++;
+      continue;
+    }
+
+    if (typeof value === "string") {
+      const normalizedValue = value.trim();
+      if (normalizedValue.length > 4 && !Number.isNaN(Date.parse(normalizedValue))) {
+        dateCount++;
+      }
     }
   }
 
-  const sample = Math.min(nonNull.length, 100);
-  if (numCount / sample > 0.8) return "numerical";
-  if (dateCount / sample > 0.8) return "date";
+  const sampleSize = Math.min(nonMissingValues.length, 100);
+  if (numericCount / sampleSize > 0.8) return "numerical";
+  if (dateCount / sampleSize > 0.8) return "date";
   return "categorical";
 }
 
 export function analyzeDataset(data: Record<string, unknown>[]): DatasetInfo {
-  if (data.length === 0) return { rows: 0, columns: 0, columnInfos: [], data: [] };
+  if (data.length === 0) {
+    return { rows: 0, columns: 0, columnInfos: [], data: [] };
+  }
 
-  const columns = Object.keys(data[0]);
-  const columnInfos: ColumnInfo[] = columns.map((col) => {
-    const values = data.map((row) => row[col]);
-    const nonNull = values.filter((v) => v !== null && v !== undefined && v !== "");
-    const type = detectColumnType(values);
+  // Use the union of keys so columns appearing after the first row are not lost.
+  const columns = [...new Set(data.flatMap((row) => Object.keys(row)))];
+  const columnInfos: ColumnInfo[] = columns.map((column) => {
+    const values = data.map((row) => row[column]);
+    const nonMissingValues = values.filter((value) => !isMissingValue(value));
+
     return {
-      name: col,
-      type,
-      nonNullCount: nonNull.length,
-      nullCount: values.length - nonNull.length,
-      uniqueCount: new Set(nonNull.map(String)).size,
+      name: column,
+      type: detectColumnType(values),
+      nonNullCount: nonMissingValues.length,
+      nullCount: values.length - nonMissingValues.length,
+      uniqueCount: new Set(nonMissingValues.map(String)).size,
     };
   });
 
   return { rows: data.length, columns: columns.length, columnInfos, data };
 }
 
-export function computeSummaryStats(data: Record<string, unknown>[], columnInfos: ColumnInfo[]): SummaryStats[] {
+export function computeSummaryStats(
+  data: Record<string, unknown>[],
+  columnInfos: ColumnInfo[]
+): SummaryStats[] {
   return columnInfos
-    .filter((c) => c.type === "numerical")
-    .map((col) => {
-      const nums = data
-        .map((row) => Number(row[col.name]))
-        .filter((n) => !isNaN(n))
-        .sort((a, b) => a - b);
+    .filter((column) => column.type === "numerical")
+    .map((column) => {
+      const nums = getNumericValues(data, column.name).sort((a, b) => a - b);
 
+      // Keep the existing numeric return contract. A count of zero identifies
+      // an empty column; the other zeroes are placeholders, not measured values.
       if (nums.length === 0) {
-        return { column: col.name, count: 0, mean: 0, std: 0, min: 0, q25: 0, median: 0, q75: 0, max: 0 };
+        return {
+          column: column.name,
+          count: 0,
+          mean: 0,
+          std: 0,
+          min: 0,
+          q25: 0,
+          median: 0,
+          q75: 0,
+          max: 0,
+        };
       }
 
-      const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
-      const variance = nums.reduce((sum, n) => sum + (n - mean) ** 2, 0) / nums.length;
-      const std = Math.sqrt(variance);
-
-      const percentile = (arr: number[], p: number) => {
-        const idx = (p / 100) * (arr.length - 1);
-        const lower = Math.floor(idx);
-        const frac = idx - lower;
-        return arr[lower] + (arr[Math.min(lower + 1, arr.length - 1)] - arr[lower]) * frac;
-      };
+      const mean = nums.reduce((sum, value) => sum + value, 0) / nums.length;
+      const variance =
+        nums.reduce((sum, value) => sum + (value - mean) ** 2, 0) / nums.length;
 
       return {
-        column: col.name,
+        column: column.name,
         count: nums.length,
         mean,
-        std,
+        std: Math.sqrt(variance),
         min: nums[0],
         q25: percentile(nums, 25),
         median: percentile(nums, 50),
@@ -112,63 +174,100 @@ export function computeSummaryStats(data: Record<string, unknown>[], columnInfos
     });
 }
 
-export function computeMissingValues(data: Record<string, unknown>[], columnInfos: ColumnInfo[]): MissingValueInfo[] {
-  return columnInfos.map((col) => ({
-    column: col.name,
-    missing: col.nullCount,
+export function computeMissingValues(
+  data: Record<string, unknown>[],
+  columnInfos: ColumnInfo[]
+): MissingValueInfo[] {
+  return columnInfos.map((column) => ({
+    column: column.name,
+    missing: column.nullCount,
     total: data.length,
-    percentage: data.length > 0 ? (col.nullCount / data.length) * 100 : 0,
+    percentage: data.length > 0 ? (column.nullCount / data.length) * 100 : 0,
   }));
 }
 
-export function computeCorrelation(data: Record<string, unknown>[], columnInfos: ColumnInfo[]): { columns: string[]; matrix: number[][] } {
-  const numCols = columnInfos.filter((c) => c.type === "numerical").map((c) => c.name);
-  const vectors = numCols.map((col) => data.map((row) => Number(row[col])));
+export function computeCorrelation(
+  data: Record<string, unknown>[],
+  columnInfos: ColumnInfo[]
+): { columns: string[]; matrix: number[][] } {
+  const numericColumns = columnInfos
+    .filter((column) => column.type === "numerical")
+    .map((column) => column.name);
 
-  const matrix: number[][] = numCols.map((_, i) =>
-    numCols.map((_, j) => {
-      const x = vectors[i];
-      const y = vectors[j];
-      const n = x.length;
-      const validPairs = x.map((xi, k) => [xi, y[k]] as [number, number]).filter(([a, b]) => !isNaN(a) && !isNaN(b));
-      if (validPairs.length < 2) return 0;
+  const vectors = numericColumns.map((column) =>
+    data.map((row) => parseNumericValue(row[column]))
+  );
 
-      const mx = validPairs.reduce((s, [a]) => s + a, 0) / validPairs.length;
-      const my = validPairs.reduce((s, [, b]) => s + b, 0) / validPairs.length;
+  const matrix = numericColumns.map((_, rowIndex) =>
+    numericColumns.map((_, columnIndex) => {
+      const x = vectors[rowIndex];
+      const y = vectors[columnIndex];
+      const validPairs: [number, number][] = [];
 
-      let num = 0, dx = 0, dy = 0;
-      for (const [a, b] of validPairs) {
-        num += (a - mx) * (b - my);
-        dx += (a - mx) ** 2;
-        dy += (b - my) ** 2;
+      for (let index = 0; index < x.length; index++) {
+        const xValue = x[index];
+        const yValue = y[index];
+
+        if (xValue !== null && yValue !== null) {
+          validPairs.push([xValue, yValue]);
+        }
       }
 
-      const denom = Math.sqrt(dx * dy);
-      return denom === 0 ? 0 : num / denom;
+      if (validPairs.length < 2) return 0;
+
+      const meanX =
+        validPairs.reduce((sum, [value]) => sum + value, 0) / validPairs.length;
+      const meanY =
+        validPairs.reduce((sum, [, value]) => sum + value, 0) / validPairs.length;
+
+      let numerator = 0;
+      let squaredDeviationX = 0;
+      let squaredDeviationY = 0;
+
+      for (const [xValue, yValue] of validPairs) {
+        numerator += (xValue - meanX) * (yValue - meanY);
+        squaredDeviationX += (xValue - meanX) ** 2;
+        squaredDeviationY += (yValue - meanY) ** 2;
+      }
+
+      const denominator = Math.sqrt(squaredDeviationX * squaredDeviationY);
+      return denominator === 0 ? 0 : numerator / denominator;
     })
   );
 
-  return { columns: numCols, matrix };
+  return { columns: numericColumns, matrix };
 }
 
-export function getDistributionData(data: Record<string, unknown>[], column: string, bins = 20): { bin: string; count: number }[] {
-  const nums = data.map((row) => Number(row[column])).filter((n) => !isNaN(n));
+export function getDistributionData(
+  data: Record<string, unknown>[],
+  column: string,
+  bins = 20
+): { bin: string; count: number }[] {
+  const nums = getNumericValues(data, column);
   if (nums.length === 0) return [];
 
-  const min = Math.min(...nums);
-  const max = Math.max(...nums);
-  if (min === max) return [{ bin: String(min), count: nums.length }];
-
-  const binWidth = (max - min) / bins;
-  const buckets = Array(bins).fill(0);
-
-  for (const n of nums) {
-    const idx = Math.min(Math.floor((n - min) / binWidth), bins - 1);
-    buckets[idx]++;
+  const minimum = Math.min(...nums);
+  const maximum = Math.max(...nums);
+  if (minimum === maximum) {
+    return [{ bin: String(minimum), count: nums.length }];
   }
 
-  return buckets.map((count, i) => ({
-    bin: `${(min + i * binWidth).toFixed(1)}`,
+  // Prevent invalid or excessively large bucket arrays from breaking rendering.
+  const bucketCount =
+    Number.isInteger(bins) && bins > 0 ? Math.min(bins, 100) : 20;
+  const binWidth = (maximum - minimum) / bucketCount;
+  const buckets = Array(bucketCount).fill(0);
+
+  for (const value of nums) {
+    const bucketIndex = Math.min(
+      Math.floor((value - minimum) / binWidth),
+      bucketCount - 1
+    );
+    buckets[bucketIndex]++;
+  }
+
+  return buckets.map((count, index) => ({
+    bin: (minimum + index * binWidth).toFixed(1),
     count,
   }));
 }
@@ -183,37 +282,50 @@ export interface BoxPlotData {
   outliers: number[];
 }
 
-export function getBoxPlotData(data: Record<string, unknown>[], column: string): BoxPlotData | null {
-  const nums = data.map((row) => Number(row[column])).filter((n) => !isNaN(n)).sort((a, b) => a - b);
+export function getBoxPlotData(
+  data: Record<string, unknown>[],
+  column: string
+): BoxPlotData | null {
+  const nums = getNumericValues(data, column).sort((a, b) => a - b);
   if (nums.length === 0) return null;
-
-  const percentile = (arr: number[], p: number) => {
-    const idx = (p / 100) * (arr.length - 1);
-    const lower = Math.floor(idx);
-    const frac = idx - lower;
-    return arr[lower] + (arr[Math.min(lower + 1, arr.length - 1)] - arr[lower]) * frac;
-  };
 
   const q1 = percentile(nums, 25);
   const median = percentile(nums, 50);
   const q3 = percentile(nums, 75);
-  const iqr = q3 - q1;
-  const lowerFence = q1 - 1.5 * iqr;
-  const upperFence = q3 + 1.5 * iqr;
+  const interquartileRange = q3 - q1;
+  const lowerFence = q1 - 1.5 * interquartileRange;
+  const upperFence = q3 + 1.5 * interquartileRange;
 
-  const whiskerMin = nums.find((n) => n >= lowerFence) ?? nums[0];
-  const whiskerMax = [...nums].reverse().find((n) => n <= upperFence) ?? nums[nums.length - 1];
-  const outliers = nums.filter((n) => n < lowerFence || n > upperFence);
+  const whiskerMin = nums.find((value) => value >= lowerFence) ?? nums[0];
+  const whiskerMax =
+    [...nums].reverse().find((value) => value <= upperFence) ??
+    nums[nums.length - 1];
+  const outliers = nums.filter(
+    (value) => value < lowerFence || value > upperFence
+  );
 
-  return { column, min: whiskerMin, q1, median, q3, max: whiskerMax, outliers };
+  return {
+    column,
+    min: whiskerMin,
+    q1,
+    median,
+    q3,
+    max: whiskerMax,
+    outliers,
+  };
 }
 
-export function getCategoricalDistribution(data: Record<string, unknown>[], column: string): { category: string; count: number }[] {
+export function getCategoricalDistribution(
+  data: Record<string, unknown>[],
+  column: string
+): { category: string; count: number }[] {
   const counts: Record<string, number> = {};
+
   for (const row of data) {
-    const val = String(row[column] ?? "N/A");
-    counts[val] = (counts[val] || 0) + 1;
+    const value = String(row[column] ?? "N/A");
+    counts[value] = (counts[value] || 0) + 1;
   }
+
   return Object.entries(counts)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 20)
@@ -225,34 +337,41 @@ export function getRadarData(
   categoryCol: string,
   valueCols: string[]
 ): Record<string, unknown>[] {
-  const aggregated: Record<string, Record<string, { sum: number; count: number }>> = {};
+  const aggregated: Record<
+    string,
+    Record<string, { sum: number; count: number }>
+  > = {};
 
   for (const row of data) {
-    const category = String(row[categoryCol] ?? "Unknown");
-    if (!aggregated[category]) aggregated[category] = {};
+    const categoryValue = row[categoryCol];
+    const category = isMissingValue(categoryValue)
+      ? "Unknown"
+      : String(categoryValue);
 
-    for (const valCol of valueCols) {
-      const val = Number(row[valCol]);
-      if (!isNaN(val)) {
-        if (!aggregated[category][valCol]) aggregated[category][valCol] = { sum: 0, count: 0 };
-        aggregated[category][valCol].sum += val;
-        aggregated[category][valCol].count += 1;
+    for (const valueColumn of valueCols) {
+      const value = parseNumericValue(row[valueColumn]);
+      if (value === null) continue;
+
+      if (!aggregated[category]) aggregated[category] = {};
+      if (!aggregated[category][valueColumn]) {
+        aggregated[category][valueColumn] = { sum: 0, count: 0 };
       }
+
+      aggregated[category][valueColumn].sum += value;
+      aggregated[category][valueColumn].count++;
     }
   }
 
-  // Convert to averages and take top 10 categories to avoid cluttering the radar
   return Object.entries(aggregated)
     .slice(0, 8)
     .map(([category, values]) => {
       const result: Record<string, unknown> = { category };
-      for (const valCol of valueCols) {
-        if (values[valCol]) {
-          result[valCol] = values[valCol].sum / values[valCol].count;
-        } else {
-          result[valCol] = 0;
-        }
+
+      for (const valueColumn of valueCols) {
+        const metric = values[valueColumn];
+        result[valueColumn] = metric ? metric.sum / metric.count : 0;
       }
+
       return result;
     });
 }
@@ -265,14 +384,19 @@ export function getMapData(
   const aggregated: Record<string, number> = {};
 
   for (const row of data) {
-    // Basic cleanup: trim and uppercase for easier matching with iso3 codes or state names
-    const location = String(row[locationCol] || "").trim().toUpperCase();
-    const val = Number(row[valueCol]);
+    const locationValue = row[locationCol];
+    const value = parseNumericValue(row[valueCol]);
 
-    if (location && !isNaN(val)) {
-      aggregated[location] = (aggregated[location] || 0) + val;
-    }
+    if (isMissingValue(locationValue) || value === null) continue;
+
+    const location = String(locationValue).trim().toUpperCase();
+    if (!location) continue;
+
+    aggregated[location] = (aggregated[location] || 0) + value;
   }
 
-  return Object.entries(aggregated).map(([location, value]) => ({ location, value }));
+  return Object.entries(aggregated).map(([location, value]) => ({
+    location,
+    value,
+  }));
 }
